@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 
 import numpy as np
@@ -118,6 +119,9 @@ def init(
         torch.backends.cudnn.benchmark = False
         torch.use_deterministic_algorithms(True, warn_only=False)
 
+    if os.environ.get("MILES_SYNC_DEBUG") == "1":
+        _install_sync_counter(args.rank)
+
     if args.debug_deterministic_collective:
         assert not args.overlap_grad_reduce, "deterministic collectives require synchronous grad sync"
 
@@ -134,6 +138,31 @@ def init(
 
 
 # TODO shall we use a simpler method to determine which rank to init wandb?
+def _install_sync_counter(rank):
+    import collections
+    import traceback
+    import warnings
+
+    counts = collections.Counter()
+    seen = [0]
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        if "synchronizing" not in str(message):
+            return
+        frames = [f for f in traceback.extract_stack()[:-1] if "/warnings.py" not in f.filename]
+        key = " <- ".join(f"{f.filename.split('site-packages/')[-1].replace('/root/', '')}:{f.lineno}" for f in frames[-4:][::-1])
+        counts[key] += 1
+        seen[0] += 1
+        if seen[0] % 2000 == 0 and rank == 0:
+            print(f"SYNCDEBUG total={seen[0]}", flush=True)
+            for k, v in counts.most_common(40):
+                print(f"SYNCDEBUG {v:7d} {k}", flush=True)
+
+    warnings.simplefilter("always")
+    warnings.showwarning = show
+    torch.cuda.set_sync_debug_mode("warn")
+
+
 def is_first_replica_megatron_main_rank():
     return (
         get_parallel_state().effective_dp_cp.rank == 0
