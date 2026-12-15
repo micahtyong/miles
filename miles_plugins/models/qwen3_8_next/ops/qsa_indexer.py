@@ -203,9 +203,13 @@ class Qwen38NextQSAIndexer(MegatronModule):
         query_positions: Tensor,
         layout: PackedBlockLayout | None = None,
     ) -> Tensor:
-        """``[T, num_blocks]`` fp32 logits, invalid blocks at ``-inf``."""
-        scores = torch.einsum("mhd,nd->mnh", q.float(), block_k.float())
-        logits = torch.relu(scores).sum(dim=-1) / math.sqrt(self.head_dim)
+        """``[T, num_blocks]`` fp32 logits, invalid blocks at ``-inf``.
+
+        Like sglang's indexer kernel, the GEMM runs in the operands' dtype and accumulates in fp32.
+        """
+        tokens, heads, dim = q.shape
+        scores = torch.mm(q.reshape(tokens * heads, dim), block_k.t(), out_dtype=torch.float32)
+        logits = scores.view(tokens, heads, -1).relu_().sum(dim=1) / math.sqrt(self.head_dim)
         if layout is None:
             valid = block_causal_mask(query_positions, block_k.shape[0], self.compress_ratio)
         else:
