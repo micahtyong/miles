@@ -2,6 +2,8 @@ import dataclasses
 import inspect
 import itertools
 
+import torch
+
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
     MegatronHfWeightIteratorBase,
     _iter_mm_tower_units,
@@ -12,6 +14,14 @@ from miles.utils.lora.utils import is_lora_weight_name
 from ..megatron_to_hf import postprocess_hf_param
 from ..megatron_to_hf.processors import quantize_params
 from ..misc_utils import strip_param_name_prefix
+
+
+def _stage_on_host(tensor):
+    """Queue a copy into pinned host memory; it is complete only after the current stream syncs."""
+    if not tensor.is_cuda:
+        return tensor.detach().to("cpu", copy=True)
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    return host.copy_(tensor.detach(), non_blocking=True)
 
 
 class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
@@ -85,11 +95,15 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
                 **self._source_name_kwargs(self._bridge.export_adapter_weights),
             )
             named_weights = self._postprocess_and_quantize(named_weights, "lora")
-            return [
-                (h, w.detach().to("cpu", copy=True) if self._adapter_export_cpu else w)
+            exported = [
+                (h, _stage_on_host(w) if self._adapter_export_cpu else w)
                 for h, w, _m in named_weights
                 if is_lora_weight_name(h)
             ]
+            if self._adapter_export_cpu and torch.cuda.is_available():
+                # one wait for every staged copy instead of one per tensor
+                torch.cuda.current_stream().synchronize()
+            return exported
 
     @staticmethod
     def _source_name_kwargs(export_fn) -> dict:
