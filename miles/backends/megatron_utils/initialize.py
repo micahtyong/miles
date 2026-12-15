@@ -151,6 +151,9 @@ def init(
         # uninitialized memory and costs ~5% of forward kernel time
         torch.utils.deterministic.fill_uninitialized_memory = os.environ.get("MILES_FILL_UNINIT", "0") == "1"
 
+    if os.environ.get("MILES_SYNC_DEBUG") == "1":
+        _install_sync_counter(args.backend.rank)
+
     if args.debug_deterministic_collective:
         assert not args.backend.overlap_grad_reduce, "deterministic collectives require synchronous grad sync"
 
@@ -167,6 +170,31 @@ def init(
         extra_src = ckpt_load_config.model_dump() if ckpt_load_config is not None else {}
         fn_args = compute_custom_function_config(args, x, extra_src)
         custom_init(fn_args)
+
+
+def _install_sync_counter(rank):
+    import collections
+    import traceback
+    import warnings
+
+    counts = collections.Counter()
+    seen = [0]
+
+    def show(message, category, filename, lineno, file=None, line=None):
+        if "synchronizing" not in str(message):
+            return
+        frames = [f for f in traceback.extract_stack()[:-1] if "/warnings.py" not in f.filename]
+        key = " <- ".join(f"{f.filename.split('site-packages/')[-1].replace('/root/', '')}:{f.lineno}" for f in frames[-4:][::-1])
+        counts[key] += 1
+        seen[0] += 1
+        if seen[0] % 2000 == 0 and rank == 0:
+            print(f"SYNCDEBUG total={seen[0]}", flush=True)
+            for k, v in counts.most_common(40):
+                print(f"SYNCDEBUG {v:7d} {k}", flush=True)
+
+    warnings.simplefilter("always")
+    warnings.showwarning = show
+    torch.cuda.set_sync_debug_mode("warn")
 
 
 # TODO shall we use a simpler method to determine which rank to init wandb?
